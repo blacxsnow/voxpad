@@ -1,0 +1,3 @@
+[submodule "tools/whisper-vulkan-builder"]
+	path = tools/whisper-vulkan-builder
+	url = https://github.com/blacxsnow/whisper-vulkan-builder.git

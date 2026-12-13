@@ -1,0 +1,8 @@
+# VoxPad runtime dependencies.
+#
+# numpy and PyAudio come from the system Python (Fedora packages python3-numpy
+# and python3-PyAudio). The virtualenv is created with --system-site-packages.
+pywhispercpp>=1.5.1
+webrtcvad>=2.0.10
+PySide6==6.12.1
+requests>=2.32

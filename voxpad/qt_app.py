@@ -110,7 +110,7 @@ class VoxPadWindow(QMainWindow):
         self._device_actions: dict[int, QAction] = {}
 
         self.setWindowTitle(APP_NAME)
-        self.setWindowIcon(self._icon("accessories-text-editor"))
+        self.setWindowIcon(self._icon("voxpad"))
         self.resize(int(self.config.get("window_width", 900)), int(self.config.get("window_height", 640)))
 
         self.editor = NotesEditor(self.config)
@@ -389,8 +389,8 @@ class VoxPadWindow(QMainWindow):
         self.addToolBar(toolbar)
 
     def _build_tray(self) -> None:
-        self.tray = QSystemTrayIcon(self._icon("audio-input-microphone"), self)
-        self.tray.setToolTip(APP_NAME)
+        self.tray = QSystemTrayIcon(self._tray_icon(False), self)
+        self.tray.setToolTip(f"{APP_NAME} — Idle")
         tray_menu = QMenu()
         self.tray_show_action = QAction("Show VoxPad", self)
         self.tray_show_action.triggered.connect(self._show_window)
@@ -619,7 +619,8 @@ class VoxPadWindow(QMainWindow):
         active = state in ("loading", "listening", "processing")
         self.start_action.setText("Stop dictation  (F9)" if active else "Start dictation  (F9)")
         self.tray_toggle_action.setText("Stop dictation" if active else "Start dictation")
-        self.tray.setIcon(self._icon("media-record" if state == "listening" else "audio-input-microphone"))
+        self.tray.setIcon(self._tray_icon(state == "listening"))
+        self.tray.setToolTip(f"{APP_NAME} — {labels.get(state, state.title())}")
         if state in ("loading", "listening", "processing"):
             self._cancel_idle_unload()
         elif state == "idle":
@@ -1290,6 +1291,16 @@ class VoxPadWindow(QMainWindow):
     def _status(self, message: str) -> None:
         self.statusBar().showMessage(message, 4000)
 
+    def _tray_icon(self, listening: bool) -> QIcon:
+        """Full-colour tray icon that stays visible on light and dark panels."""
+        name = "voxpad-tray-active.svg" if listening else "voxpad-tray.svg"
+        local = Path(__file__).resolve().parent.parent / "assets" / name
+        if local.is_file():
+            icon = QIcon(str(local))
+            if not icon.isNull():
+                return icon
+        return self._icon("media-record" if listening else "audio-input-microphone")
+
     def _icon(self, name: str) -> QIcon:
         icon = QIcon.fromTheme(name)
         if not icon.isNull():
@@ -1350,7 +1361,12 @@ def main() -> int:
         "QMenu::item:selected { background: #3daee9; color: #ffffff; }"
         "QMenu::separator { background: #3a414a; height: 1px; margin: 4px 8px; }"
     )
-    app.setWindowIcon(QIcon.fromTheme("accessories-text-editor"))
+    asset_icon = Path(__file__).resolve().parent.parent / "assets/voxpad.svg"
+    app.setWindowIcon(
+        QIcon(str(asset_icon))
+        if asset_icon.is_file()
+        else QIcon.fromTheme("accessories-text-editor")
+    )
 
     lock = QLockFile(str(paths.state_dir() / "voxpad.lock"))
     lock.setStaleLockTime(30000)

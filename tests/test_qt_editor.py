@@ -13,10 +13,11 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
+from PySide6.QtGui import QFont, QTextLayout  # noqa: E402
 from PySide6.QtWidgets import QApplication  # noqa: E402
 
 from voxpad.qt_checkers import Diagnostic  # noqa: E402
-from voxpad.qt_editor import NotesEditor  # noqa: E402
+from voxpad.qt_editor import NotesEditor, wrapped_segments  # noqa: E402
 
 _app = QApplication.instance() or QApplication([])
 
@@ -55,6 +56,40 @@ class EditorTests(unittest.TestCase):
         self.assertTrue(self.editor.find_next("one", False))
         self.assertEqual(self.editor.replace_all("one", "three", False), 2)
         self.assertEqual(self.editor.toPlainText(), "three two three")
+
+    def test_wrapped_span_covers_every_visual_line(self) -> None:
+        text = "alpha bravo charlie delta echo foxtrot golf hotel india juliet "
+        layout = QTextLayout(text, QFont("Monospace", 11))
+        layout.beginLayout()
+        while True:
+            line = layout.createLine()
+            if not line.isValid():
+                break
+            line.setLineWidth(120)
+        layout.endLayout()
+        self.assertGreater(layout.lineCount(), 2)
+        segments = wrapped_segments(layout, 0, len(text))
+        self.assertEqual(len(segments), layout.lineCount())
+        self.assertEqual(segments[0][1], 0)
+        self.assertEqual(segments[-1][2], len(text))
+
+    def test_span_only_paints_intersecting_lines(self) -> None:
+        text = "alpha bravo charlie delta echo foxtrot golf hotel india juliet "
+        layout = QTextLayout(text, QFont("Monospace", 11))
+        layout.beginLayout()
+        while True:
+            line = layout.createLine()
+            if not line.isValid():
+                break
+            line.setLineWidth(120)
+        layout.endLayout()
+        middle = layout.lineAt(1)
+        start = middle.textStart() + 2
+        end = start + 3
+        segments = wrapped_segments(layout, start, end)
+        self.assertEqual(len(segments), 1)
+        self.assertEqual(segments[0][1], start)
+        self.assertEqual(segments[0][2], end)
 
     def test_diagnostics_are_stored(self) -> None:
         self.editor.setPlainText("recieve")

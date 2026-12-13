@@ -1,14 +1,13 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2026 Dr. Parth Joshi (GitHub: blacxsnow)
-"""Spelling/grammar integration for the Qt UI.
+"""LanguageTool integration for the Qt UI.
 
-Harper runs as a persistent LSP server (millisecond lints); LanguageTool runs
-as an optional local Java server for on-demand deep checks.
+LanguageTool runs as a local Java server. It supplies spelling, grammar and
+style matches for live paragraph checks and deep checks.
 """
 
 from __future__ import annotations
 
-import json
 import os
 import shutil
 import socket
@@ -19,13 +18,12 @@ import urllib.request
 import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable, Optional
+from typing import Optional
 
-from PySide6.QtCore import QObject, QProcess, QThreadPool, QRunnable, QTimer, Signal, Slot
+from PySide6.QtCore import QObject, QThreadPool, QRunnable, QTimer, Signal, Slot
 
 from . import paths
 
-HARPER_VERSION = "3.4.0"
 LANGUAGETOOL_VERSION = "6.6"
 LANGUAGETOOL_URL = f"https://languagetool.org/download/LanguageTool-{LANGUAGETOOL_VERSION}.zip"
 
@@ -45,306 +43,13 @@ class Diagnostic:
     raw: dict = field(default_factory=dict)
 
 
-def _extract_suggestions(raw: dict) -> list[str]:
-    suggestions: list[str] = []
-    for item in raw.get("suggestions", []) or []:
-        text = str(item)
-        if text.startswith("Replace with:"):
-            text = text.split(":", 1)[1].strip().strip("“”\"'")
-        if text:
-            suggestions.append(text)
-    return suggestions
-
-
-class HarperClient(QObject):
-    """Minimal LSP client for harper-ls."""
-
-    diagnostics_ready = Signal(str, list)  # uri, list[Diagnostic]
-    started = Signal(bool)  # available
-    log = Signal(str)
-
-    def __init__(self, user_dict: Path, dialect: str = "American", parent=None) -> None:
-        super().__init__(parent)
-        self._user_dict = user_dict
-        self._dialect = dialect
-        self._proc: Optional[QProcess] = None
-        self._buffer = bytearray()
-        self._next_id = 100
-        self._action_callbacks: dict[int, Callable[[list], None]] = {}
-        self._uri = ""
-        self._version = 0
-        self._started = False
-
-    # -- process ------------------------------------------------------------
-
-    def binary(self) -> Optional[str]:
-        env = os.environ.get("VOXPAD_HARPER")
-        if env and Path(env).is_file():
-            return env
-        candidates = [
-            paths.data_dir() / "tools/harper/harper-ls",
-            Path.home() / ".local/share/voxpad/tools/harper/harper-ls",
-        ]
-        for candidate in candidates:
-            if candidate.is_file() and os.access(candidate, os.X_OK):
-                return str(candidate)
-        return shutil.which("harper-ls")
-
-    def start(self) -> bool:
-        if self._proc is not None and self._proc.state() != QProcess.ProcessState.NotRunning:
-            return True
-        binary = self.binary()
-        if not binary:
-            self.log.emit("Harper is not installed; spelling/grammar disabled")
-            self.started.emit(False)
-            return False
-        self._user_dict.parent.mkdir(parents=True, exist_ok=True)
-        try:
-            self._user_dict.touch(exist_ok=True)
-        except OSError:
-            pass
-        self._proc = QProcess(self)
-        self._proc.setProgram(binary)
-        self._proc.setArguments(["--stdio"])
-        self._proc.readyReadStandardOutput.connect(self._read_stdout)
-        self._proc.finished.connect(self._on_finished)
-        self._proc.start()
-        if not self._proc.waitForStarted(4000):
-            self.log.emit("Harper failed to start")
-            self.started.emit(False)
-            return False
-        self._request(
-            "initialize",
-            {
-                "processId": None,
-                "rootUri": None,
-                "capabilities": {},
-                "workspaceFolders": None,
-            },
-        )
-        return True
-
-    def _on_finished(self, *_args) -> None:
-        self._started = False
-        self.started.emit(False)
-
-    def shutdown(self) -> None:
-        if self._proc is None:
-            return
-        try:
-            self._notify("exit", {})
-            self._proc.terminate()
-            if not self._proc.waitForFinished(800):
-                self._proc.kill()
-                self._proc.waitForFinished(400)
-        except Exception:
-            pass
-        self._proc = None
-
-    # -- LSP plumbing -------------------------------------------------------
-
-    def _send(self, payload: dict) -> None:
-        if self._proc is None:
-            return
-        data = json.dumps(payload).encode("utf-8")
-        self._proc.write(f"Content-Length: {len(data)}\r\n\r\n".encode("ascii") + data)
-
-    def _notify(self, method: str, params: dict) -> None:
-        self._send({"jsonrpc": "2.0", "method": method, "params": params})
-
-    def _request(self, method: str, params: dict, callback=None) -> int:
-        self._next_id += 1
-        request_id = self._next_id
-        if callback is not None:
-            self._action_callbacks[request_id] = callback
-        self._send({"jsonrpc": "2.0", "id": request_id, "method": method, "params": params})
-        return request_id
-
-    def _read_stdout(self) -> None:
-        if self._proc is None:
-            return
-        self._buffer.extend(self._proc.readAllStandardOutput().data())
-        while True:
-            header_end = self._buffer.find(b"\r\n\r\n")
-            if header_end < 0:
-                return
-            header = bytes(self._buffer[:header_end]).decode("ascii", "replace")
-            length = 0
-            for line in header.split("\r\n"):
-                if line.lower().startswith("content-length:"):
-                    length = int(line.split(":", 1)[1].strip())
-                    break
-            body_start = header_end + 4
-            if len(self._buffer) < body_start + length:
-                return
-            body = bytes(self._buffer[body_start : body_start + length])
-            del self._buffer[: body_start + length]
-            try:
-                self._handle(json.loads(body.decode("utf-8")))
-            except Exception:
-                continue
-
-    def _handle(self, message: dict) -> None:
-        method = message.get("method")
-        if method is None:
-            request_id = message.get("id")
-            callback = self._action_callbacks.pop(request_id, None)
-            if callback is not None:
-                callback(message.get("result") or [])
-            return
-
-        if method == "textDocument/publishDiagnostics":
-            params = message.get("params") or {}
-            uri = str(params.get("uri") or "")
-            if uri != self._uri:
-                return
-            diagnostics = []
-            for raw in params.get("diagnostics") or []:
-                rng = raw.get("range") or {}
-                start = rng.get("start") or {}
-                end = rng.get("end") or {}
-                code = str(raw.get("code") or "")
-                kind = "spelling" if code == "SpellCheck" or "spell" in str(raw.get("message", "")).lower() else "grammar"
-                start_line = int(start.get("line", 0))
-                end_line = int(end.get("line", start_line))
-                diagnostics.append(
-                    Diagnostic(
-                        line=start_line,
-                        start=int(start.get("character", 0)),
-                        end=int(end.get("character", 0)) if end_line == start_line else 1_000_000,
-                        message=str(raw.get("message") or code),
-                        rule=code,
-                        kind=kind,
-                        suggestions=_extract_suggestions(raw),
-                        source="Harper",
-                        raw=raw,
-                    )
-                )
-            self.diagnostics_ready.emit(uri, diagnostics)
-            return
-
-        if method == "workspace/configuration":
-            items = (message.get("params") or {}).get("items") or []
-            settings = {
-                "harper-ls": {
-                    "dialect": self._dialect,
-                    "userDictPath": str(self._user_dict),
-                }
-            }
-            self._send(
-                {
-                    "jsonrpc": "2.0",
-                    "id": message.get("id"),
-                    "result": [settings for _ in items],
-                }
-            )
-            return
-
-        if message.get("id") is not None and "method" in message:
-            # client/registerCapability, workspace/workspaceFolders, ...
-            self._send({"jsonrpc": "2.0", "id": message["id"], "result": None})
-            return
-
-        if method == "window/logMessage":
-            text = str((message.get("params") or {}).get("message") or "")
-            if text:
-                self.log.emit(text)
-
-        if method == "initialize-result":
-            self._started = True
-
-    # -- document -----------------------------------------------------------
-
-    def open_document(self, uri: str, text: str) -> None:
-        if not self._proc or not self._started:
-            return
-        if uri != self._uri:
-            if self._uri:
-                self._notify("textDocument/didClose", {"textDocument": {"uri": self._uri}})
-            self._uri = uri
-            self._version = 1
-            self._notify(
-                "textDocument/didOpen",
-                {
-                    "textDocument": {
-                        "uri": uri,
-                        "languageId": "plaintext",
-                        "version": self._version,
-                        "text": text,
-                    }
-                },
-            )
-        else:
-            self._version += 1
-            self._notify(
-                "textDocument/didChange",
-                {
-                    "textDocument": {"uri": uri, "version": self._version},
-                    "contentChanges": [{"text": text}],
-                },
-            )
-
-    def request_actions(
-        self, uri: str, diagnostic: Diagnostic, callback: Callable[[list], None]
-    ) -> None:
-        if not self._proc:
-            callback([])
-            return
-        raw = diagnostic.raw or {
-            "range": {
-                "start": {"line": diagnostic.line, "character": diagnostic.start},
-                "end": {"line": diagnostic.line, "character": diagnostic.end},
-            },
-            "message": diagnostic.message,
-            "code": diagnostic.rule,
-            "source": diagnostic.source,
-        }
-        self._request(
-            "textDocument/codeAction",
-            {
-                "textDocument": {"uri": uri},
-                "range": raw.get("range"),
-                "context": {"diagnostics": [raw]},
-            },
-            callback,
-        )
-
-    def execute(self, command: str, arguments: list) -> None:
-        if not self._proc:
-            return
-        self._request("workspace/executeCommand", {"command": command, "arguments": arguments})
-
-    # -- initialize response ------------------------------------------------
-
-    def _handle_init(self, result: dict) -> None:
-        self._started = True
-        self._notify("initialized", {})
-        self.started.emit(True)
-
-
-# The initialize response is an ordinary response; hook it specially.
-_orig_handle = HarperClient._handle
-
-
-def _handle_wrapper(self: HarperClient, message: dict) -> None:
-    if message.get("id") and "result" in message and not message.get("method"):
-        result = message.get("result")
-        if isinstance(result, dict) and "capabilities" in result:
-            self._handle_init(result)
-            return
-    _orig_handle(self, message)
-
-
-HarperClient._handle = _handle_wrapper  # type: ignore[method-assign]
-
-
 class _CheckSignals(QObject):
     result = Signal(int, list, str)  # generation, diagnostics, error
     status = Signal(str)
 
 
 class LanguageToolChecker(QObject):
-    """Lazy local LanguageTool server with on-demand checks."""
+    """Lazy local LanguageTool server with live and deep checks."""
 
     result = Signal(int, list)  # generation, list[Diagnostic]
     error = Signal(int, str)
@@ -362,6 +67,9 @@ class LanguageToolChecker(QObject):
         self._idle = QTimer(self)
         self._idle.setSingleShot(True)
         self._idle.timeout.connect(self.stop_server)
+        self._started = False
+
+    # -- tools --------------------------------------------------------------
 
     def tool_root(self) -> Path:
         return paths.data_dir() / "tools/languagetool"
@@ -370,6 +78,31 @@ class LanguageToolChecker(QObject):
         root = self.tool_root() / f"LanguageTool-{LANGUAGETOOL_VERSION}"
         candidate = root / "languagetool-server.jar"
         return candidate if candidate.is_file() else None
+
+    def available(self) -> bool:
+        return self._java() is not None
+
+    # -- public -------------------------------------------------------------
+
+    def warmup(self) -> None:
+        """Start the Java server without checking text."""
+        self._idle.stop()
+
+        class Warm(QRunnable):
+            def __init__(inner_self) -> None:
+                super().__init__()
+                inner_self.signals = _CheckSignals()
+                inner_self.signals.status.connect(self.status.emit)
+
+            def run(inner_self) -> None:
+                try:
+                    self._ensure_server(inner_self.signals)
+                    self._started = True
+                    inner_self.signals.status.emit("Grammar server ready")
+                except Exception as exc:
+                    inner_self.signals.status.emit(f"Grammar unavailable: {exc}")
+
+        self._pool.start(Warm())
 
     def check(self, text: str, language: str = "en-US") -> int:
         self._generation += 1
@@ -387,7 +120,7 @@ class LanguageToolChecker(QObject):
                 try:
                     inner_self.signals.status.emit("Preparing LanguageTool…")
                     self._ensure_server(inner_self.signals)
-                    inner_self.signals.status.emit("Deep checking…")
+                    inner_self.signals.status.emit("Checking grammar…")
                     diags = self._request(text, language)
                     inner_self.signals.result.emit(generation, diags, "")
                 except Exception as exc:
@@ -402,21 +135,22 @@ class LanguageToolChecker(QObject):
 
     @Slot(int, list, str)
     def _on_job_result(self, generation: int, diagnostics: list, error: str) -> None:
-        self._finish(generation, diagnostics, error)
-
-    def _finish(self, generation: int, diagnostics: list, error: str) -> None:
         self._active_job = None
         if generation != self._generation:
             return
+        self._started = True
         self._idle.start(600_000)
         if error:
             self.error.emit(generation, error)
         else:
             self.result.emit(generation, diagnostics)
 
+    # -- server -------------------------------------------------------------
+
     def _ensure_server(self, signals: _CheckSignals) -> None:
         with self._lock:
             if self._process is not None and self._process.poll() is None:
+                self._started = True
                 return
             jar = self.jar()
             if jar is None:
@@ -447,6 +181,7 @@ class LanguageToolChecker(QObject):
                     raise RuntimeError("LanguageTool server exited while starting")
                 try:
                     with socket.create_connection(("127.0.0.1", self._port), timeout=0.5):
+                        self._started = True
                         return
                 except OSError:
                     time.sleep(0.25)
@@ -469,7 +204,8 @@ class LanguageToolChecker(QObject):
                         break
                     handle.write(chunk)
                     done += len(chunk)
-                    signals.progress.emit(done, total)
+                    if total and done % (10 * 1024 * 1024) < 256 * 1024:
+                        signals.status.emit(f"Downloading LanguageTool… {done * 100 // total}%")
             tmp.replace(archive)
         if not target.is_dir():
             signals.status.emit("Extracting LanguageTool…")
@@ -496,6 +232,16 @@ class LanguageToolChecker(QObject):
             return int(sock.getsockname()[1])
 
     def _request(self, text: str, language: str) -> list[Diagnostic]:
+        if len(text) <= 12000:
+            return self._request_chunk(text, language, text, 0)
+        diagnostics: list[Diagnostic] = []
+        for chunk, offset in _chunk_text(text):
+            diagnostics.extend(self._request_chunk(chunk, language, text, offset))
+        return diagnostics
+
+    def _request_chunk(
+        self, text: str, language: str, origin: str, origin_offset: int
+    ) -> list[Diagnostic]:
         import requests
 
         response = requests.post(
@@ -507,10 +253,11 @@ class LanguageToolChecker(QObject):
         payload = response.json()
         diagnostics: list[Diagnostic] = []
         for match in payload.get("matches") or []:
-            offset = int(match.get("offset", 0))
+            local_offset = int(match.get("offset", 0))
             length = int(match.get("length", 0))
-            line, column = _offset_to_line_col(text, offset)
-            end_line, end_column = _offset_to_line_col(text, offset + length)
+            offset = local_offset + origin_offset
+            line, column = _offset_to_line_col(origin, offset)
+            end_line, end_column = _offset_to_line_col(origin, offset + length)
             rule = match.get("rule") or {}
             issue_type = str(rule.get("issueType") or "")
             kind = "spelling" if issue_type == "misspelling" else "grammar"
@@ -538,6 +285,7 @@ class LanguageToolChecker(QObject):
         with self._lock:
             process = self._process
             self._process = None
+            self._started = False
         if process is None:
             return
         try:
@@ -554,6 +302,23 @@ class LanguageToolChecker(QObject):
         self._pool.waitForDone(1000)
         self._active_job = None
         self.stop_server()
+
+
+def _chunk_text(text: str, limit: int = 12000) -> list[tuple[str, int]]:
+    """Split text on line boundaries so LanguageTool stays under its size cap."""
+    if len(text) <= limit:
+        return [(text, 0)]
+    chunks: list[tuple[str, int]] = []
+    start = 0
+    while start < len(text):
+        end = min(start + limit, len(text))
+        if end < len(text):
+            newline = text.rfind("\n", start, end)
+            if newline > start + limit // 2:
+                end = newline + 1
+        chunks.append((text[start:end], start))
+        start = end
+    return chunks
 
 
 def _offset_to_line_col(text: str, offset: int) -> tuple[int, int]:

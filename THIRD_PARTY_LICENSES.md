@@ -12,8 +12,12 @@ into this repository; they are installed from system packages or PyPI.
 | NumPy | Audio resampling / RMS | BSD-3-Clause | https://numpy.org/ |
 | PyAudio / PortAudio | Microphone capture | MIT | https://people.csail.mit.edu/hubert/pyaudio/ |
 | PySide6 / Qt 6 | User interface | LGPL-3.0 (PySide6), LGPL-3.0/GPL-3.0 (Qt) | https://doc.qt.io/qtforpython-6/ |
-| Harper | Offline spelling and grammar (LSP) | Apache-2.0 | https://github.com/Automattic/harper |
-| LanguageTool | Optional local deep grammar check | LGPL-2.1 | https://languagetool.org/ |
+| LanguageTool | Live spelling and grammar checks | LGPL-2.1 | https://languagetool.org/ |
+| Proofbird GECToR BERT | Optional static grammar correction | Apache-2.0 | https://huggingface.co/proofbird/gector-bert-en |
+| Kotoshu grammar-en-cc | Optional static grammar correction | Apache-2.0 | https://huggingface.co/kotoshu/grammar-en-cc |
+| ONNX Runtime | Runs the static GEC models | MIT | https://onnxruntime.ai/ |
+| Hugging Face Tokenizers | Static GEC tokenization | Apache-2.0 | https://github.com/huggingface/tokenizers |
+| huggingface_hub | Model download helper | Apache-2.0 | https://github.com/huggingface/huggingface_hub |
 | Java runtime | Required only by LanguageTool | GPL-2.0-with-Classpath-exception | https://adoptium.net/ |
 | requests | LanguageTool HTTP client | Apache-2.0 | https://requests.readthedocs.io/ |
 | Python | Runtime | PSF-2.0 | https://python.org/ |
@@ -35,11 +39,12 @@ Vulkan backend. They are not distributed with VoxPad:
 
 ## Checker data
 
-Harper is downloaded as a pinned binary from its GitHub release; its built-in
-dictionary and rules are part of the Harper distribution (Apache-2.0).
-LanguageTool is downloaded on first deep check from languagetool.org; its
-language data and rule packs carry their own notices included in that archive.
-Neither is redistributed in this repository.
+LanguageTool is downloaded on first use from languagetool.org; its language
+data and rule packs carry their own notices included in that archive.
+Proofbird (pinned revision `v2.4.0`) and Kotoshu are downloaded from Hugging
+Face into `~/.local/share/voxpad/tools/grammar/`; their model cards carry the
+Apache-2.0 notices. None of these artifacts are redistributed in this
+repository.
 
 ## Speech models
 

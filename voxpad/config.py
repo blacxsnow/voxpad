@@ -37,8 +37,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "voice_commands": True,
     "smart_punctuation": True,
     "normalize_numbers": True,
-    "harper_live": True,
-    "harper_dialect": "American",
+    "languagetool_live": True,
+    "deep_engine": "proofbird",  # proofbird | kotoshu | languagetool
     # Editor
     "last_file": "",  # empty = default notes file
     "autosave": True,

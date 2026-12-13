@@ -25,22 +25,30 @@ from PySide6.QtWidgets import QFrame, QPlainTextEdit, QWidget
 from .qt_checkers import Diagnostic
 
 
+def wrapped_segments(layout, start: int, end: int) -> list[tuple[object, int, int]]:
+    """Split a block-relative span across the layout's visual lines.
+
+    Returns ``(line, segment_start, segment_end)`` tuples where the offsets are
+    relative to the layout's text. Empty intersections are omitted.
+    """
+    segments: list[tuple[object, int, int]] = []
+    for index in range(layout.lineCount()):
+        line = layout.lineAt(index)
+        line_start = line.textStart()
+        line_end = line_start + line.textLength()
+        segment_start = max(start, line_start)
+        segment_end = min(end, line_end)
+        if segment_end > segment_start:
+            segments.append((line, segment_start, segment_end))
+    return segments
+
+
 class DiagnosticHighlighter:
     """State holder used by the editor; formats are applied in paint_highlights."""
 
     def __init__(self, editor: "NotesEditor") -> None:
         self.editor = editor
         self._by_line: dict[int, list[Diagnostic]] = {}
-        self._spell = self._format(QColor("#e01b24"))
-        self._grammar = self._format(QColor("#1c71d8"))
-        self._deep = self._format(QColor("#26a269"))
-
-    @staticmethod
-    def _format(color: QColor) -> QTextCharFormat:
-        fmt = QTextCharFormat()
-        fmt.setUnderlineStyle(QTextCharFormat.UnderlineStyle.WaveUnderline)
-        fmt.setUnderlineColor(color)
-        return fmt
 
     def set_diagnostics(self, diagnostics: list[Diagnostic]) -> None:
         by_line: dict[int, list[Diagnostic]] = {}
@@ -75,32 +83,9 @@ class DiagnosticHighlighter:
         finally:
             painter.end()
 
-    def _paint_diag(self, painter: QPainter, block, geom: QRect, diag: Diagnostic) -> None:
-        text = block.text()
-        start = max(0, min(diag.start, len(text)))
-        end = len(text) if diag.end >= 1_000_000 else max(start, min(diag.end, len(text)))
-        if end <= start:
-            return
-        layout = block.layout()
-        if layout is None:
-            return
-        # Map character offsets to x positions. QTextLayout line 0 is enough for
-        # the normal wrapped-paragraph case; a wrapped portion is clipped.
-        line = layout.lineAt(0)
-        x1 = line.cursorToX(start)[0]
-        x2 = line.cursorToX(end)[0]
-        color = (
-            QColor("#e01b24")
-            if diag.kind == "spelling"
-            else QColor("#26a269")
-            if diag.source == "LanguageTool"
-            else QColor("#1c71d8")
-        )
-        painter.setPen(color)
-        y = geom.top() + line.y() + line.height() - 2
-        x = geom.left() + min(x1, x2)
-        width = max(2, abs(x2 - x1))
-        # A compact zig-zag is cheaper and clearer than a full wave at 1px.
+    @staticmethod
+    def _wavy(painter: QPainter, x: float, y: float, width: float) -> None:
+        """Draw a compact zig-zag, cheaper and clearer than a full wave."""
         step = 4
         points = []
         toggle = False
@@ -110,7 +95,48 @@ class DiagnosticHighlighter:
             toggle = not toggle
             offset += step
         for index in range(len(points) - 1):
-            painter.drawLine(int(points[index][0]), int(points[index][1]), int(points[index + 1][0]), int(points[index + 1][1]))
+            painter.drawLine(
+                int(points[index][0]),
+                int(points[index][1]),
+                int(points[index + 1][0]),
+                int(points[index + 1][1]),
+            )
+
+    def _paint_diag(self, painter: QPainter, block, geom: QRect, diag: Diagnostic) -> None:
+        text = block.text()
+        start = max(0, min(diag.start, len(text)))
+        end = len(text) if diag.end >= 1_000_000 else max(start, min(diag.end, len(text)))
+        layout = block.layout()
+        if layout is None:
+            return
+        color = (
+            QColor("#26a269")
+            if diag.source.startswith("GEC")
+            else QColor("#e01b24")
+            if diag.kind == "spelling"
+            else QColor("#1c71d8")
+        )
+        painter.setPen(color)
+        if end == start:
+            # Insertion suggestion: mark the gap with a short underline.
+            for index in range(layout.lineCount()):
+                line = layout.lineAt(index)
+                line_start = line.textStart()
+                if line_start <= start <= line_start + line.textLength():
+                    x = geom.left() + line.cursorToX(start)[0]
+                    y = geom.top() + line.y() + line.height() - 2
+                    self._wavy(painter, x, y, 8)
+                    return
+            return
+        # A paragraph can wrap over several visual lines; paint every
+        # intersection, not just the first line.
+        for line, seg_start, seg_end in wrapped_segments(layout, start, end):
+            x1 = line.cursorToX(seg_start)[0]
+            x2 = line.cursorToX(seg_end)[0]
+            x = geom.left() + min(x1, x2)
+            width = max(2, abs(x2 - x1))
+            y = geom.top() + line.y() + line.height() - 2
+            self._wavy(painter, x, y, width)
 
 
 class LineNumberArea(QWidget):

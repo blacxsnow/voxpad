@@ -45,8 +45,9 @@ from PySide6.QtWidgets import (
 from . import config as config_module
 from . import models, paths, textproc
 from .dictation import DictationService
-from .qt_checkers import Diagnostic, HarperClient, LanguageToolChecker
+from .qt_checkers import Diagnostic, LanguageToolChecker, _offset_to_line_col
 from .qt_editor import NotesEditor
+from .qt_grammar import GrammarHelperClient
 
 log = logging.getLogger(__name__)
 
@@ -84,10 +85,21 @@ class VoxPadWindow(QMainWindow):
         self._downloading_model: Optional[str] = None
         self._download_cancel = threading.Event()
         self._start_after_download = False
-        self._harper_ready = False
-        self._harper_diags: list[Diagnostic] = []
-        self._lt_diags: list[Diagnostic] = []
-        self._lt_generation = 0
+        self._lt_live_diags: list[Diagnostic] = []
+        self._lt_deep_diags: list[Diagnostic] = []
+        self._gec_diags: list[Diagnostic] = []
+        self._lt_generation_live = 0
+        self._lt_generation_deep = 0
+        self._lt_live_base = (0, 0)
+        self._lt_deep_base = (0, 0)
+        self._deep_text = ""
+        self._deep_chunks: list[dict] = []
+        self._deep_waiting_lt = False
+        self._deep_waiting_gec = False
+        self._gec_request = 0
+        self._pending_gec = False
+        self._live_block = -1
+        self._dictionary: set[str] = set()
         self._model_actions: dict[str, QAction] = {}
         self._device_actions: dict[int, QAction] = {}
 
@@ -105,6 +117,9 @@ class VoxPadWindow(QMainWindow):
         self._build_toolbar()
         self._build_tray()
         self._build_checkers()
+        self._lt_check_timer = QTimer(self)
+        self._lt_check_timer.setSingleShot(True)
+        self._lt_check_timer.timeout.connect(self._check_live_paragraph)
         self._connect_editor()
         self._open_startup_file()
 
@@ -118,9 +133,8 @@ class VoxPadWindow(QMainWindow):
         self._signal_timer.start()
         self._install_signals()
 
-        self._harper_sync_timer = QTimer(self)
-        self._harper_sync_timer.setSingleShot(True)
-        self._harper_sync_timer.timeout.connect(self._sync_harper_document)
+        if self.live_check_action.isChecked():
+            self._lt_check_timer.start(500)
         if bool(self.config.get("dictation_on_start", False)):
             QTimer.singleShot(400, self._start_dictation)
 
@@ -265,11 +279,24 @@ class VoxPadWindow(QMainWindow):
 
         self.start_action = self._act("Start dictation  (F9)", self.toggle_dictation, "F9")
         self.start_action.setIcon(self._icon("audio-input-microphone"))
-        self.deep_check_action = self._act("Deep grammar check", self.deep_check, "Ctrl+Shift+G")
+        self.deep_check_action = self._act("Deep check selection/paragraph", self.deep_check, "Ctrl+Shift+G")
+        self.deep_note_action = self._act("Deep check whole note", self.deep_check_note)
+        self.engine_group = QActionGroup(self)
+        self.engine_actions: dict[str, QAction] = {}
+        for name, label in (
+            ("proofbird", "Proofbird (static GEC)"),
+            ("kotoshu", "Kotoshu (static GEC)"),
+            ("languagetool", "LanguageTool only"),
+        ):
+            action = QAction(label, self, checkable=True)
+            action.setChecked(str(self.config.get("deep_engine", "proofbird")) == name)
+            action.triggered.connect(lambda _c=False, n=name: self.select_deep_engine(n))
+            self.engine_group.addAction(action)
+            self.engine_actions[name] = action
 
         self.wrap_action = self._act("Word wrap", self._toggle_wrap, checkable=True, checked=bool(self.config.get("wrap", True)))
         self.line_numbers_action = self._act("Line numbers", self._toggle_line_numbers, checkable=True, checked=bool(self.config.get("line_numbers", False)))
-        self.live_check_action = self._act("Live spelling && grammar", self._toggle_live_check, checkable=True, checked=bool(self.config.get("harper_live", True)))
+        self.live_check_action = self._act("Live grammar (LanguageTool)", self._toggle_live_check, checkable=True, checked=bool(self.config.get("languagetool_live", True)))
         self.idle_unload_action = self._act("Release model when idle", self._toggle_idle_unload, checkable=True, checked=int(self.config.get("model_idle_unload_s", 300) or 0) > 0)
         self.smart_punctuation_action = self._act("Smart punctuation", lambda v: self._toggle_bool("smart_punctuation", v), checkable=True, checked=bool(self.config.get("smart_punctuation", True)))
         self.normalize_numbers_action = self._act("Normalize numbers, dates and times", lambda v: self._toggle_bool("normalize_numbers", v), checkable=True, checked=bool(self.config.get("normalize_numbers", True)))
@@ -316,6 +343,10 @@ class VoxPadWindow(QMainWindow):
         self.mic_group.setExclusive(True)
         self._rebuild_device_menu()
         speech_menu.addSeparator()
+        self.engine_menu = speech_menu.addMenu("Deep grammar engine")
+        for action in self.engine_actions.values():
+            self.engine_menu.addAction(action)
+        speech_menu.addSeparator()
         speech_menu.addAction(self.idle_unload_action)
 
         fmt_menu = menu.addMenu("&Formatting")
@@ -329,6 +360,7 @@ class VoxPadWindow(QMainWindow):
         view_menu.addSeparator()
         view_menu.addAction(self.live_check_action)
         view_menu.addAction(self.deep_check_action)
+        view_menu.addAction(self.deep_note_action)
         view_menu.addSeparator()
         view_menu.addAction(self.zoom_in_action)
         view_menu.addAction(self.zoom_out_action)
@@ -370,18 +402,50 @@ class VoxPadWindow(QMainWindow):
             self.tray.show()
 
     def _build_checkers(self) -> None:
-        dictionary = paths.config_dir() / "dictionary.txt"
-        self.harper = HarperClient(dictionary, self.config.get("harper_dialect", "American"), self)
-        self.harper.diagnostics_ready.connect(self._on_harper_diagnostics)
-        self.harper.started.connect(self._on_harper_started)
-        self.harper.log.connect(self._on_checker_log)
-        if self.config.get("harper_live", True):
-            QTimer.singleShot(0, self.harper.start)
-
+        self._load_dictionary()
         self.lt = LanguageToolChecker(self)
         self.lt.result.connect(self._on_lt_result)
         self.lt.error.connect(self._on_lt_error)
         self.lt.status.connect(self._on_checker_log)
+        if self.live_check_action.isChecked():
+            QTimer.singleShot(0, self.lt.warmup)
+
+        self.grammar = GrammarHelperClient(Path(__file__).resolve().parent.parent, self)
+        self.grammar.ready.connect(self._on_gec_ready)
+        self.grammar.failed.connect(self._on_gec_failed)
+        self.grammar.result.connect(self._on_gec_result)
+        self.grammar.error.connect(self._on_gec_error)
+        self.grammar.status.connect(self._on_checker_log)
+
+    def _dictionary_path(self) -> Path:
+        return paths.config_dir() / "dictionary.txt"
+
+    def _load_dictionary(self) -> None:
+        self._dictionary = set()
+        try:
+            for line in self._dictionary_path().read_text(encoding="utf-8").splitlines():
+                word = line.strip().lower()
+                if word and not word.startswith("#"):
+                    self._dictionary.add(word)
+        except OSError:
+            pass
+
+    def _add_to_dictionary(self, word: str) -> None:
+        word = word.strip().strip(".,;:!?()[]{}\"'")
+        if not word:
+            return
+        key = word.lower()
+        if key in self._dictionary:
+            return
+        self._dictionary.add(key)
+        try:
+            self._dictionary_path().parent.mkdir(parents=True, exist_ok=True)
+            with self._dictionary_path().open("a", encoding="utf-8") as handle:
+                handle.write(word + "\n")
+        except OSError:
+            pass
+        self._apply_diagnostics()
+        self._lt_check_timer.start(250)
 
 
     # -- editor wiring ------------------------------------------------------
@@ -401,8 +465,8 @@ class VoxPadWindow(QMainWindow):
         self._save_config()
         self._update_title()
         self._update_counts()
-        if hasattr(self, "_harper_sync_timer"):
-            self._harper_sync_timer.start(300)
+        if hasattr(self, "_lt_check_timer") and self.live_check_action.isChecked():
+            self._lt_check_timer.start(300)
 
     # -- actions ------------------------------------------------------------
 
@@ -418,7 +482,7 @@ class VoxPadWindow(QMainWindow):
         self._update_title()
         self._update_counts()
         self._status(f"New note: {path.name}")
-        self._sync_harper_document()
+        self._lt_check_timer.start(300)
 
     def open_note(self) -> None:
         path, _ = QFileDialog.getOpenFileName(self, "Open note", str(self.editor.path.parent if self.editor.path else Path.home()), "Text files (*.txt *.md);;All files (*)")
@@ -430,7 +494,7 @@ class VoxPadWindow(QMainWindow):
         self._save_config()
         self._update_title()
         self._update_counts()
-        self._sync_harper_document()
+        self._lt_check_timer.start(300)
 
     def save_note(self) -> None:
         if self.editor.path is None:
@@ -569,7 +633,7 @@ class VoxPadWindow(QMainWindow):
         )
         self.editor.insert_dictated(cleaned)
         self._update_counts()
-        self._harper_sync_timer.start(350)
+        self._lt_check_timer.start(350)
 
     def _on_command(self, command: str) -> None:
         if command in ("new_line", "new_paragraph"):
@@ -579,7 +643,7 @@ class VoxPadWindow(QMainWindow):
         elif command == "stop":
             self.service.stop()
         self._update_counts()
-        self._harper_sync_timer.start(350)
+        self._lt_check_timer.start(350)
 
     def _on_level(self, level: float) -> None:
         self.level_bar.setValue(int(max(0.0, min(1.0, level)) * 1000))
@@ -633,15 +697,13 @@ class VoxPadWindow(QMainWindow):
         self._save_config()
 
     def _toggle_live_check(self, value: bool) -> None:
-        self.config["harper_live"] = bool(value)
+        self.config["languagetool_live"] = bool(value)
         if value:
-            if not self._harper_ready:
-                self.harper.start()
-            self._sync_harper_document()
+            self.lt.warmup()
+            self._lt_check_timer.start(300)
         else:
-            self._harper_diags = []
-            self.harper.shutdown()
-            self._harper_ready = False
+            self._lt_live_diags = []
+            self.lt.stop_server()
             self._apply_diagnostics()
         self._save_config()
 
@@ -723,30 +785,69 @@ class VoxPadWindow(QMainWindow):
 
     # -- checkers -----------------------------------------------------------
 
-    def _current_uri(self) -> str:
-        path = self.editor.path or (paths.config_dir() / "untitled.txt")
-        return QUrl.fromLocalFile(str(path)).toString()
-
-    def _on_harper_started(self, available: bool) -> None:
-        self._harper_ready = available
-        if available:
-            self._sync_harper_document()
-        elif self.live_check_action.isChecked():
-            self._status("Harper unavailable; spelling/grammar disabled")
-
-    def _sync_harper_document(self) -> None:
-        if not self._harper_ready or not self.live_check_action.isChecked():
+    def _check_live_paragraph(self) -> None:
+        if not self.live_check_action.isChecked() or self._quitting:
             return
-        self.harper.open_document(self._current_uri(), self.editor.toPlainText())
-
-    def _on_harper_diagnostics(self, uri: str, diagnostics: list) -> None:
-        if uri != self._current_uri() or not self.live_check_action.isChecked():
+        block = self.editor.textCursor().block()
+        text = block.text()
+        if not text.strip():
             return
-        self._harper_diags = diagnostics
-        self._apply_diagnostics()
+        if self._live_block == block.blockNumber() and self._lt_live_diags:
+            return
+        self._live_block = block.blockNumber()
+        self._lt_live_base = (block.blockNumber(), 0)
+        self._lt_generation_live = self.lt.check(text, "en-US")
+
+    def _rebase(self, diagnostics: list[Diagnostic], base_line: int, base_col: int) -> list[Diagnostic]:
+        out: list[Diagnostic] = []
+        for diag in diagnostics:
+            line = diag.line + base_line
+            start = diag.start + (base_col if diag.line == 0 else 0)
+            end = diag.end + (base_col if diag.line == 0 and diag.end < 1_000_000 else 0)
+            out.append(
+                Diagnostic(
+                    line=line,
+                    start=start,
+                    end=end,
+                    message=diag.message,
+                    rule=diag.rule,
+                    kind=diag.kind,
+                    suggestions=list(diag.suggestions),
+                    source=diag.source,
+                    raw=diag.raw,
+                )
+            )
+        return out
+
+    def _word_at(self, diag: Diagnostic) -> str:
+        block = self.editor.document().findBlockByNumber(diag.line)
+        if not block.isValid():
+            return ""
+        text = block.text()
+        end = len(text) if diag.end >= 1_000_000 else diag.end
+        return text[max(0, diag.start) : max(0, end)].strip()
+
+    def _filter_diagnostics(self, diagnostics: list[Diagnostic]) -> list[Diagnostic]:
+        out: list[Diagnostic] = []
+        for diag in diagnostics:
+            if diag.kind == "spelling" and self._word_at(diag).lower() in self._dictionary:
+                continue
+            out.append(diag)
+        # Remove exact duplicates while preserving the first source.
+        seen = set()
+        unique = []
+        for diag in out:
+            key = (diag.line, diag.start, diag.end, diag.kind, diag.message)
+            if key in seen:
+                continue
+            seen.add(key)
+            unique.append(diag)
+        return unique
 
     def _apply_diagnostics(self) -> None:
-        combined = (self._harper_diags if self.live_check_action.isChecked() else []) + self._lt_diags
+        combined = self._filter_diagnostics(
+            self._lt_live_diags + self._lt_deep_diags + self._gec_diags
+        )
         self.editor.set_diagnostics(combined)
         count = len(combined)
         self.checker_label.setText(f"{count} issue{'s' if count != 1 else ''}" if count else "")
@@ -755,71 +856,195 @@ class VoxPadWindow(QMainWindow):
         if message:
             self.statusBar().showMessage(message, 2500)
 
+    # -- LanguageTool -------------------------------------------------------
+
+    def _on_lt_result(self, generation: int, diagnostics: list) -> None:
+        if generation == self._lt_generation_live:
+            self._lt_live_diags = self._filter_diagnostics(
+                self._rebase(diagnostics, *self._lt_live_base)
+            )
+            self._apply_diagnostics()
+            return
+        if generation == self._lt_generation_deep:
+            self._lt_deep_diags = self._rebase(diagnostics, *self._lt_deep_base)
+            self._deep_waiting_lt = False
+            self._finish_deep()
+
+    def _on_lt_error(self, generation: int, message: str) -> None:
+        if generation == self._lt_generation_live:
+            self._status(f"Live grammar: {message}")
+            return
+        if generation == self._lt_generation_deep:
+            self._deep_waiting_lt = False
+            self._finish_deep()
+            QMessageBox.warning(self, "Deep check failed", message)
+
+    # -- static GEC ---------------------------------------------------------
+
+    def select_deep_engine(self, name: str) -> None:
+        self.config["deep_engine"] = name
+        for key, action in self.engine_actions.items():
+            action.setChecked(key == name)
+        if self._deep_waiting_gec:
+            # The in-flight deep check used the previous engine; drop its GEC
+            # half and keep the LanguageTool results.
+            self._deep_waiting_gec = False
+            self._pending_gec = False
+            self._gec_request = 0
+            self._gec_diags = []
+            self._finish_deep()
+        if name == "languagetool":
+            self.grammar.unload()
+        elif self.grammar.loaded_engine():
+            self.grammar.load(name)
+        self._status(
+            "Deep grammar: LanguageTool only"
+            if name == "languagetool"
+            else f"Deep grammar: LanguageTool + {name.title()}"
+        )
+        self._save_config()
+
+    def _on_gec_ready(self, engine: str) -> None:
+        if self._pending_gec and engine == str(self.config.get("deep_engine", "proofbird")):
+            self._pending_gec = False
+            self._send_gec()
+
+    def _on_gec_failed(self, message: str) -> None:
+        if self._quitting:
+            return
+        if self._deep_waiting_gec:
+            self._deep_waiting_gec = False
+            self._finish_deep()
+        self._status(f"Static grammar unavailable: {message}")
+
+    def _on_gec_error(self, request_id: int, message: str) -> None:
+        if request_id != self._gec_request:
+            return
+        self._deep_waiting_gec = False
+        self._finish_deep()
+        self._status(f"Static grammar error: {message}")
+
+    def _send_gec(self) -> None:
+        engine = str(self.config.get("deep_engine", "proofbird"))
+        self._gec_request = self.grammar.check_batch(engine, self._deep_chunks)
+        if not self._gec_request:
+            self._deep_waiting_gec = False
+            self._finish_deep()
+
+    def _on_gec_result(self, request_id: int, engine: str, edits: list) -> None:
+        if request_id != self._gec_request:
+            return
+        base_line, base_col = self._lt_deep_base
+        converted: list[Diagnostic] = []
+        for edit in edits:
+            try:
+                start = int(edit.get("start", 0))
+                length = int(edit.get("length", 0))
+                replacement = str(edit.get("replacement", ""))
+                original = str(edit.get("original") or "")
+            except Exception:
+                continue
+            if not replacement:
+                continue
+            line, column = _offset_to_line_col(self._deep_text, start)
+            end_line, end_column = _offset_to_line_col(self._deep_text, start + length)
+            if not original:
+                original = self._deep_text[start : start + length]
+            converted.append(
+                Diagnostic(
+                    line=line + base_line,
+                    start=column + (base_col if line == 0 else 0),
+                    end=(end_column + (base_col if line == 0 and end_line == line else 0))
+                    if end_line == line
+                    else 1_000_000,
+                    message=(
+                        f"Grammar: insert “{replacement.strip()}”"
+                        if length == 0
+                        else f"Grammar: replace “{original}” with “{replacement}”"
+                    ),
+                    rule="GEC",
+                    kind="grammar",
+                    suggestions=[replacement],
+                    source=f"GEC:{engine}",
+                    raw=edit,
+                )
+            )
+        self._gec_diags = converted
+        self._deep_waiting_gec = False
+        self._finish_deep()
+
+    # -- deep check ---------------------------------------------------------
+
+    def _split_chunks(self, text: str) -> list[dict]:
+        chunks: list[dict] = []
+        for match in re.finditer(r"[^.!?]*[.!?]+(?:\s+|$)|[^.!?]+$", text):
+            piece = match.group()
+            if not piece.strip():
+                continue
+            offset = match.start()
+            # Keep each chunk well inside the encoder limit.
+            while len(piece) > 1200:
+                cut = piece.rfind(" ", 0, 1200)
+                if cut < 400:
+                    cut = 1200
+                chunks.append({"text": piece[:cut], "offset": offset})
+                offset += cut
+                piece = piece[cut:]
+            if piece.strip():
+                chunks.append({"text": piece, "offset": offset})
+        return chunks or [{"text": text, "offset": 0}]
+
+    def _start_deep(self, text: str, base_line: int, base_col: int) -> None:
+        if not text.strip():
+            self._status("Nothing to check")
+            return
+        engine = str(self.config.get("deep_engine", "proofbird"))
+        self._deep_text = text
+        self._deep_chunks = self._split_chunks(text)
+        self._lt_deep_base = (base_line, base_col)
+        self._lt_deep_diags = []
+        self._gec_diags = []
+        self._pending_gec = False
+        self._deep_waiting_lt = True
+        self._deep_waiting_gec = engine != "languagetool"
+        self.deep_check_action.setEnabled(False)
+        self.deep_note_action.setEnabled(False)
+        self.checker_label.setText("Deep checking…")
+        self._lt_generation_deep = self.lt.check(text, "en-US")
+        if self._deep_waiting_gec:
+            if self.grammar.loaded_engine() == engine:
+                self._send_gec()
+            else:
+                self._pending_gec = True
+                self.grammar.load(engine)
+
+    def _finish_deep(self) -> None:
+        if self._deep_waiting_lt or self._deep_waiting_gec:
+            return
+        self._apply_diagnostics()
+        self.deep_check_action.setEnabled(True)
+        self.deep_note_action.setEnabled(True)
+        count = len(self._filter_diagnostics(self._lt_deep_diags + self._gec_diags))
+        self._status(f"Deep check: {count} suggestion{'s' if count != 1 else ''}")
+
     def deep_check(self) -> None:
         cursor = self.editor.textCursor()
         if cursor.hasSelection():
             text = cursor.selectedText().replace("\u2029", "\n")
-            start_cursor = QTextCursor(self.editor.document())
-            start_cursor.setPosition(cursor.selectionStart())
+            start = cursor.selectionStart()
         else:
             block = cursor.block()
             text = block.text()
-            start_cursor = QTextCursor(block)
-        if not text.strip():
-            self._status("Nothing to check")
-            return
-        base_block = self.editor.document().findBlock(start_cursor.position())
-        base_line = base_block.blockNumber()
-        base_col = start_cursor.position() - base_block.position()
-        self._lt_base = (base_line, base_col)
-        self._lt_diags = []
-        self._apply_diagnostics()
-        self.deep_check_action.setEnabled(False)
-        self._checker_status_backup = self.checker_label.text()
-        self.checker_label.setText("Deep checking…")
-        self._lt_generation = self.lt.check(text, "en-US")
+            start = block.position()
+        base_block = self.editor.document().findBlock(start)
+        self._start_deep(text, base_block.blockNumber(), start - base_block.position())
 
-    def _on_lt_result(self, generation: int, diagnostics: list) -> None:
-        if generation != self._lt_generation:
-            return
-        base_line, base_col = getattr(self, "_lt_base", (0, 0))
-        rebased: list[Diagnostic] = []
-        for diag in diagnostics:
-            line = diag.line + base_line
-            start = diag.start + (base_col if diag.line == 0 else 0)
-            end = diag.end + (base_col if diag.line == 0 and diag.end < 1_000_000 else 0)
-            rebased.append(
-                Diagnostic(
-                    line=line,
-                    start=start,
-                    end=end,
-                    message=diag.message,
-                    rule=diag.rule,
-                    kind=diag.kind,
-                    suggestions=diag.suggestions,
-                    source="LanguageTool",
-                    raw=diag.raw,
-                )
-            )
-        self._lt_diags = rebased
-        self._apply_diagnostics()
-        self.deep_check_action.setEnabled(True)
+    def deep_check_note(self) -> None:
+        self._start_deep(self.editor.toPlainText(), 0, 0)
 
-    def _on_lt_error(self, generation: int, message: str) -> None:
-        if generation != self._lt_generation:
-            return
-        self.deep_check_action.setEnabled(True)
-        self.checker_label.setText("")
-        QMessageBox.warning(self, "Deep check failed", message)
+    # -- context menu -------------------------------------------------------
 
     def _show_context_menu(self, position: QPoint, diagnostic: Diagnostic) -> None:
-        if diagnostic.source == "Harper":
-            self.harper.request_actions(
-                self._current_uri(),
-                diagnostic,
-                lambda actions: self._show_harper_actions(position, diagnostic, actions),
-            )
-            return
         menu = QMenu(self)
         for suggestion in diagnostic.suggestions[:8]:
             action = menu.addAction(f"Replace with: {suggestion}")
@@ -830,58 +1055,56 @@ class VoxPadWindow(QMainWindow):
             )
         if diagnostic.suggestions:
             menu.addSeparator()
+        if diagnostic.kind == "spelling":
+            word = self._word_at(diagnostic)
+            if word:
+                add = menu.addAction(f'Add “{word}” to dictionary')
+                add.triggered.connect(lambda _c=False, w=word: self._add_to_dictionary(w))
+        if diagnostic.source.startswith("GEC"):
+            ignore = menu.addAction("Ignore this suggestion")
+            ignore.triggered.connect(
+                lambda _c=False, d=diagnostic: self._ignore_gec(d)
+            )
         menu.addAction(diagnostic.message).setEnabled(False)
         menu.exec(position)
 
-    def _show_harper_actions(self, position: QPoint, diagnostic: Diagnostic, actions: list) -> None:
-        menu = QMenu(self)
-        for action in actions:
-            title = str(action.get("title") or "")
-            edit = action.get("edit") or {}
-            changes = edit.get("changes") or {}
-            edits = changes.get(self._current_uri()) or []
-            if edits and edits[0].get("newText") is not None:
-                edit0 = edits[0]
-                rng = edit0.get("range") or {}
-                start = rng.get("start") or {}
-                end = rng.get("end") or {}
-                qa = menu.addAction(title)
-                qa.triggered.connect(
-                    lambda _c=False, e=edit0, s=start, en=end: self.editor.apply_replacement(
-                        int(s.get("line", 0)),
-                        int(s.get("character", 0)),
-                        int(en.get("character", 0)),
-                        str(e.get("newText", "")),
-                    )
-                )
-            elif title.startswith("Add ") or title.startswith("Ignore"):
-                command = action.get("command")
-                arguments = action.get("arguments") or []
-                if command:
-                    qa = menu.addAction(title)
-                    qa.triggered.connect(
-                        lambda _c=False, cmd=command, args=arguments: self.harper.execute(cmd, args)
-                    )
-        if menu.isEmpty():
-            menu.addAction(diagnostic.message).setEnabled(False)
-        menu.exec(position)
+    def _ignore_gec(self, diagnostic: Diagnostic) -> None:
+        self._gec_diags = [d for d in self._gec_diags if d is not diagnostic]
+        self._apply_diagnostics()
 
     # -- editor callbacks ---------------------------------------------------
 
     def _on_editor_changed(self) -> None:
         self._update_counts()
-        self._lt_diags = []
+        self._lt_live_diags = []
+        self._live_block = -1
+        # Results in flight describe the old text; invalidate their
+        # generations so they cannot repopulate the cleared lists.
+        self._lt_generation_live = -1
+        self._lt_generation_deep = -1
+        # Deep results belong to the old text; discard them and any pending
+        # static request (its result will be ignored by request id).
+        self._lt_deep_diags = []
+        self._gec_diags = []
+        self._deep_waiting_lt = False
+        self._deep_waiting_gec = False
+        self._pending_gec = False
+        self._gec_request = 0
+        self.deep_check_action.setEnabled(True)
+        self.deep_note_action.setEnabled(True)
         self._apply_diagnostics()
         if self.live_check_action.isChecked():
-            self._harper_sync_timer.start(400)
+            self._lt_check_timer.start(800)
 
     def _on_cursor_moved(self) -> None:
-        pass
+        block = self.editor.textCursor().blockNumber()
+        if block != self._live_block and self.live_check_action.isChecked():
+            self._lt_check_timer.start(250)
 
     def _on_saved(self, path: str) -> None:
         self._update_title()
-        if hasattr(self, "_harper_sync_timer"):
-            self._harper_sync_timer.start(120)
+        if self.live_check_action.isChecked():
+            self._lt_check_timer.start(200)
 
     def _update_title(self) -> None:
         name = self.editor.path.name if self.editor.path else "Untitled"
@@ -974,7 +1197,7 @@ class VoxPadWindow(QMainWindow):
         self.editor.flush_autosave()
         self._save_window_state()
         try:
-            self.harper.shutdown()
+            self.grammar.shutdown()
         except Exception:
             pass
         try:
@@ -1045,7 +1268,7 @@ class VoxPadWindow(QMainWindow):
             "About VoxPad",
             "<b>VoxPad</b><br>"
             "Fast notes with local English dictation.<br><br>"
-            "whisper.cpp + Vulkan, Harper spelling/grammar, LanguageTool deep checks.<br>"
+            "whisper.cpp + Vulkan, LanguageTool grammar, optional static GEC.<br>"
             "AGPL-3.0-or-later.",
         )
 

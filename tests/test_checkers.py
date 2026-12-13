@@ -11,19 +11,26 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from voxpad.qt_checkers import _extract_suggestions, _offset_to_line_col  # noqa: E402
+from voxpad.qt_checkers import _chunk_text, _offset_to_line_col  # noqa: E402
 
 
 class CheckerTests(unittest.TestCase):
+    def test_chunking_respects_newlines(self) -> None:
+        text = ("para one.\n" * 2000) + "tail"
+        chunks = _chunk_text(text, 500)
+        self.assertGreater(len(chunks), 1)
+        self.assertEqual("".join(chunk for chunk, _ in chunks), text)
+        offsets = [offset for _, offset in chunks]
+        self.assertEqual(offsets, sorted(offsets))
+        for chunk, offset in chunks:
+            self.assertEqual(text[offset : offset + len(chunk)], chunk)
+            self.assertLessEqual(len(chunk), 500)
+
     def test_offset_mapping(self) -> None:
         text = "one\ntwo three"
         self.assertEqual(_offset_to_line_col(text, 0), (0, 0))
         self.assertEqual(_offset_to_line_col(text, 4), (1, 0))
         self.assertEqual(_offset_to_line_col(text, 8), (1, 4))
-
-    def test_suggestion_cleanup(self) -> None:
-        raw = {"suggestions": ["Replace with: “receive”", "Replace with: \"the\"", "keep"]}
-        self.assertEqual(_extract_suggestions(raw), ["receive", "the", "keep"])
 
 
 if __name__ == "__main__":

@@ -44,10 +44,10 @@ makes typing special characters unreliable. VoxPad removes that layer:
 - Qt 6 native menu bar with real side-opening submenus, and a system tray icon
   with Start/Stop and Show/Quit.
 - Find/replace, undo/redo, word wrap, line numbers, zoom.
-- **Harper** offline spelling + grammar underlines while you type, with
+- **LanguageTool** live spelling and grammar underlines while you type, with
   right-click replacements, ignore, and a personal dictionary.
-- Optional **LanguageTool** local deep check for the current paragraph or
-  selection.
+- Optional **static GEC** deep check (Proofbird or Kotoshu, ONNX) merged with
+  LanguageTool for the selection, current paragraph, or whole note.
 - Model picker with a one-time download from Hugging Face.
 - New Note creates a timestamped file in the same folder instead of discarding
   the current one; everything autosaves.
@@ -58,21 +58,23 @@ Fedora 45 system packages:
 
 ```
 python3-numpy python3-PyAudio portaudio
-java-21-openjdk    # optional, only for LanguageTool deep checks
+java-21-openjdk    # required for live spelling/grammar checks
 ```
 
-PySide6, whisper.cpp and the VAD are installed into the project venv. Harper is
-downloaded by `setup.sh`; LanguageTool is downloaded lazily on the first deep
-check.
+PySide6, whisper.cpp and the VAD are installed into the project venv.
+LanguageTool is downloaded lazily on the first live check. The optional static
+GEC models need Python 3.14 (for the `onnxruntime` wheel) and run in a separate
+helper venv; `setup.sh` creates it and fetches Proofbird and Kotoshu.
 
 Then:
 
 ```bash
 git clone --recurse-submodules <this repo>
 cd voxpad
-./setup.sh          # creates .venv, installs pywhispercpp + webrtcvad,
-                    # downloads Harper, initialises the Vulkan builder
-                    # submodule, and installs the desktop entry
+./setup.sh          # creates .venv and .venv-grammar, installs
+                    # pywhispercpp + webrtcvad, fetches the static GEC
+                    # models, initialises the Vulkan builder submodule,
+                    # and installs the desktop entry
 ./bin/voxpad
 ```
 
@@ -214,21 +216,31 @@ process’s RAM and GPU memory, but no autosave or graceful tray cleanup occurs.
 
 ## Spelling and grammar
 
-VoxPad uses two local engines:
+VoxPad checks text locally; note contents never leave the machine and no
+language model is involved.
 
-- **Harper** (Apache-2.0, English) runs as a persistent LSP server. Diagnostics
-  appear as wavy underlines:
+- **LanguageTool** (LGPL-2.1, Java 21) is the live engine. It starts warm at
+  launch and rechecks the current paragraph roughly 0.8 s after you stop
+  typing. Diagnostics appear as wavy underlines:
   - red for spelling;
   - blue for grammar/style.
-  Right-click an underlined span for replacements, ignore, or add to the
-  personal dictionary at `~/.config/voxpad/dictionary.txt`.
-- **LanguageTool** (LGPL-2.1, Java 21) is optional and runs only for **Speech →
-  Deep grammar check** (or `Ctrl+Shift+G`) on the selection or current
-  paragraph. Its matches use green underlines. The server starts lazily and is
-  stopped after 10 idle minutes.
+  Right-click an underlined span for replacements, ignore, or add the word to
+  the personal dictionary at `~/.config/voxpad/dictionary.txt`.
+- **Static GEC** (grammar error correction) supplies deeper rewrites during a
+  deep check. Two ONNX models are supported:
+  - **Proofbird** (GECToR BERT, Apache-2.0) — the default;
+  - **Kotoshu** (grammar-en-cc, Apache-2.0).
+  Only the selected engine is loaded, keeping memory at roughly 125–420 MB.
+  Choose the engine under **Speech → Deep grammar engine**; pick
+  *LanguageTool only* to skip GEC entirely.
+- **Deep checks** merge LanguageTool and the active GEC engine. Run them on the
+  selection or current paragraph with **View → Deep check
+  selection/paragraph** (`Ctrl+Shift+G`), or on the whole note with **View →
+  Deep check whole note**. GEC matches are underlined in green; right-click for
+  the replacement, or ignore it.
 
-Nothing is sent to a network service. Harper is fast enough for paragraph
-debounce; LanguageTool is intentionally on-demand because it is heavier.
+The Java server stops after 10 idle minutes. The GEC helper is started on
+demand and exits with the application.
 
 ## Configuration
 
@@ -252,14 +264,15 @@ debounce; LanguageTool is intentionally on-demand because it is heavier.
   "autosave": true,
   "autosave_ms": 1200,
   "close_to_tray": true,
-  "harper_live": true,
-  "harper_dialect": "American",
+  "languagetool_live": true,
+  "deep_engine": "proofbird",
   "dictation_on_start": false
 }
 ```
 
 Most of these are editable from the menu. `insert_mode` can be `end`
-(always append) or `cursor` (insert at the caret).
+(always append) or `cursor` (insert at the caret). `deep_engine` is
+`proofbird`, `kotoshu`, or `languagetool`.
 
 ## Architecture
 
@@ -267,7 +280,9 @@ Most of these are editable from the menu. `insert_mode` can be `end`
 voxpad/
   qt_app.py       Qt 6 window, native menu bar, tray, actions, lifecycle
   qt_editor.py    QPlainTextEdit pad, autosave, find/replace, underlines
-  qt_checkers.py  Harper LSP client and LanguageTool local server client
+  qt_checkers.py  LanguageTool local server client and diagnostics
+  qt_grammar.py   QProcess client for the static GEC helper
+  grammar_helper.py  Python 3.14 ONNX runner (Proofbird / Kotoshu)
   dictation.py    PyAudio capture → webrtcvad → whisper.cpp worker
   models.py       model discovery and download
   textproc.py     punctuation/number/command post-processing
@@ -276,10 +291,10 @@ voxpad/
 ```
 
 Threading: one capture thread and one decoder thread for dictation; Qt signals
-marshal callbacks onto the GUI thread. Harper runs as an LSP subprocess;
-LanguageTool runs as a local Java server only during deep checks. The model is
-loaded lazily on first Start and released on idle, model switch, close-to-tray,
-quit, or termination signals.
+marshal callbacks onto the GUI thread. LanguageTool runs as a local Java
+server; the static GEC helper is a Python 3.14 subprocess that loads one ONNX
+model at a time. The speech model is loaded lazily on first Start and released
+on idle, model switch, close-to-tray, quit, or termination signals.
 
 ## Known limits
 
@@ -294,8 +309,9 @@ quit, or termination signals.
   6-second utterance.
 - The Qt tray uses StatusNotifierItem; without a host, closing the window quits
   instead of hiding. The in-app Start button and `F9` always work.
-- Harper is English-only. LanguageTool requires Java 21 and downloads ~250 MB
-  on first deep check; both are optional for dictation.
+- LanguageTool requires Java 21 and downloads ~250 MB on first use. The static
+  GEC helper needs Python 3.14 with `onnxruntime`; without it, live
+  LanguageTool checks still work and deep checks fall back to LanguageTool.
 - PortAudio prints `ALSA lib ... unable to open slave` on startup while it
   probes devices. They are harmless.
 

@@ -24,28 +24,17 @@ python3 -m venv --system-site-packages .venv
 .venv/bin/pip install -r requirements.txt
 chmod +x bin/voxpad
 
-# Harper: offline spelling + grammar (Apache-2.0). Pinned and checksummed.
-HARPER_VERSION=3.4.0
-HARPER_TOOLS="${XDG_DATA_HOME:-$HOME/.local/share}/voxpad/tools/harper"
-mkdir -p "$HARPER_TOOLS"
-fetch_harper() {
-    local asset="$1" sha="$2"
-    local archive="$HARPER_TOOLS/.$asset.tar.gz"
-    if [[ -x "$HARPER_TOOLS/${asset%-x86_64-unknown-linux-gnu.tar.gz}" ]]; then
-        return
-    fi
-    command -v curl >/dev/null || { echo "curl is required to install Harper" >&2; return; }
-    curl -fsSL -o "$archive" \
-        "https://github.com/Automattic/harper/releases/download/v${HARPER_VERSION}/${asset}"
-    echo "${sha}  ${archive}" | sha256sum -c - >/dev/null
-    tar xzf "$archive" -C "$HARPER_TOOLS"
-    rm -f "$archive"
-}
-fetch_harper "harper-cli-x86_64-unknown-linux-gnu.tar.gz" \
-    "7e6770372e3cb8add29c7923c0c2b8bec95ccb43fcbb5eadf7684caa53c2b98b"
-fetch_harper "harper-ls-x86_64-unknown-linux-gnu.tar.gz" \
-    "d80ca6f932ee04e9bebf41b9089cad472a64978ed45d7e01283d872346e6ed70"
-chmod +x "$HARPER_TOOLS/harper-cli" "$HARPER_TOOLS/harper-ls" 2>/dev/null || true
+# Static grammar models run in a separate Python 3.14 environment because
+# onnxruntime wheels are not available for the app's Python 3.15 yet.
+GRAMMAR_PYTHON="$(command -v python3.14 || true)"
+if [[ -n "$GRAMMAR_PYTHON" ]]; then
+    "$GRAMMAR_PYTHON" -m venv --system-site-packages .venv-grammar
+    .venv-grammar/bin/pip install -q --upgrade pip
+    .venv-grammar/bin/pip install -q -r requirements-grammar.txt
+    .venv-grammar/bin/python scripts/fetch_grammar_models.py
+else
+    echo "python3.14 not found; static GEC checks will be disabled." >&2
+fi
 
 # Desktop entry (absolute paths so it works without touching PATH).
 APPS="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
@@ -72,7 +61,8 @@ echo "VoxPad installed."
 echo "  Run:      $ROOT/bin/voxpad"
 echo "  Desktop:  VoxPad (in your application launcher)"
 echo "  Models:   ${XDG_DATA_HOME:-$HOME/.local/share}/voxpad/models"
-echo "  Harper:   $HARPER_TOOLS"
+echo "  Grammar:  ${XDG_DATA_HOME:-$HOME/.local/share}/voxpad/tools/grammar"
 echo
 echo "If the 'small.en' model is absent, Start dictation offers a one-time download."
-echo "LanguageTool deep checks download ~250 MB on first use (Java 17+ required)."
+echo "LanguageTool downloads ~250 MB on first use (Java 17+ required)."
+echo "Static grammar uses the Python 3.14 helper in .venv-grammar."

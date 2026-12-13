@@ -45,7 +45,12 @@ from PySide6.QtWidgets import (
 from . import config as config_module
 from . import models, paths, textproc
 from .dictation import DictationService
-from .qt_checkers import Diagnostic, LanguageToolChecker, _offset_to_line_col
+from .qt_checkers import (
+    Diagnostic,
+    LanguageToolChecker,
+    _offset_to_line_col,
+    remap_diagnostics,
+)
 from .qt_editor import NotesEditor
 from .qt_grammar import GrammarHelperClient
 
@@ -99,6 +104,7 @@ class VoxPadWindow(QMainWindow):
         self._gec_request = 0
         self._pending_gec = False
         self._live_block = -1
+        self._known_text = ""
         self._dictionary: set[str] = set()
         self._model_actions: dict[str, QAction] = {}
         self._device_actions: dict[int, QAction] = {}
@@ -452,6 +458,7 @@ class VoxPadWindow(QMainWindow):
 
     def _connect_editor(self) -> None:
         self.editor.content_changed.connect(self._on_editor_changed)
+        self.editor.document().contentsChange.connect(self._on_contents_change)
         self.editor.saved.connect(self._on_saved)
         self.editor.context_menu_requested.connect(self._show_context_menu)
         self.editor.cursorPositionChanged.connect(self._on_cursor_moved)
@@ -1049,9 +1056,7 @@ class VoxPadWindow(QMainWindow):
         for suggestion in diagnostic.suggestions[:8]:
             action = menu.addAction(f"Replace with: {suggestion}")
             action.triggered.connect(
-                lambda _c=False, s=suggestion, d=diagnostic: self.editor.apply_replacement(
-                    d.line, d.start, d.end, s
-                )
+                lambda _c=False, s=suggestion, d=diagnostic: self._apply_suggestion(d, s)
             )
         if diagnostic.suggestions:
             menu.addSeparator()
@@ -1068,28 +1073,67 @@ class VoxPadWindow(QMainWindow):
         menu.addAction(diagnostic.message).setEnabled(False)
         menu.exec(position)
 
+    def _apply_suggestion(self, diagnostic: Diagnostic, suggestion: str) -> None:
+        """Apply a replacement; pending underlines are remapped by the editor."""
+        block = self.editor.document().findBlockByNumber(diagnostic.line)
+        if not block.isValid():
+            return
+        block_text = block.text()
+        start = max(0, min(diagnostic.start, len(block_text)))
+        end = (
+            len(block_text)
+            if diagnostic.end >= 1_000_000
+            else max(start, min(diagnostic.end, len(block_text)))
+        )
+        self.editor.apply_replacement(diagnostic.line, start, end, suggestion)
+
     def _ignore_gec(self, diagnostic: Diagnostic) -> None:
         self._gec_diags = [d for d in self._gec_diags if d is not diagnostic]
         self._apply_diagnostics()
 
     # -- editor callbacks ---------------------------------------------------
 
+    def _on_contents_change(self, position: int, removed: int, added: int) -> None:
+        """Keep existing underlines aligned after any document edit."""
+        if self._quitting:
+            return
+        old_text = self._known_text
+        new_text = self.editor.toPlainText()
+        if (
+            position < 0
+            or removed < 0
+            or added < 0
+            or position + removed > len(old_text)
+        ):
+            # The document changed in a way we cannot map safely (for example
+            # a full reload); drop the stale diagnostics.
+            self._lt_live_diags = []
+            self._lt_deep_diags = []
+            self._gec_diags = []
+        else:
+            self._lt_live_diags = remap_diagnostics(
+                self._lt_live_diags, old_text, new_text, position, removed, added
+            )
+            self._lt_deep_diags = remap_diagnostics(
+                self._lt_deep_diags, old_text, new_text, position, removed, added
+            )
+            self._gec_diags = remap_diagnostics(
+                self._gec_diags, old_text, new_text, position, removed, added
+            )
+        self._known_text = new_text
+        self._apply_diagnostics()
+
     def _on_editor_changed(self) -> None:
         self._update_counts()
-        self._lt_live_diags = []
-        self._live_block = -1
-        # Results in flight describe the old text; invalidate their
-        # generations so they cannot repopulate the cleared lists.
+        # Anything in flight describes the old text; invalidate it so stale
+        # results cannot repopulate the remapped lists.
         self._lt_generation_live = -1
         self._lt_generation_deep = -1
-        # Deep results belong to the old text; discard them and any pending
-        # static request (its result will be ignored by request id).
-        self._lt_deep_diags = []
-        self._gec_diags = []
         self._deep_waiting_lt = False
         self._deep_waiting_gec = False
         self._pending_gec = False
         self._gec_request = 0
+        self._live_block = -1
         self.deep_check_action.setEnabled(True)
         self.deep_note_action.setEnabled(True)
         self._apply_diagnostics()

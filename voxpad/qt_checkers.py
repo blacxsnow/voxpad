@@ -16,7 +16,7 @@ import threading
 import time
 import urllib.request
 import zipfile
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Optional
 
@@ -319,6 +319,81 @@ def _chunk_text(text: str, limit: int = 12000) -> list[tuple[str, int]]:
         chunks.append((text[start:end], start))
         start = end
     return chunks
+
+
+def _line_offsets(text: str) -> list[int]:
+    """Absolute offset of the start of every line."""
+    offsets = [0]
+    offsets.extend(index + 1 for index, char in enumerate(text) if char == "\n")
+    return offsets
+
+
+def remap_diagnostics(
+    diagnostics: list[Diagnostic],
+    old_text: str,
+    new_text: str,
+    edit_start: int,
+    removed: int,
+    added: int,
+) -> list[Diagnostic]:
+    """Shift diagnostics after an edit and drop the ones it invalidated.
+
+    Offsets are converted to absolute document positions first, so replacements
+    that change length or insert newlines keep the untouched underlines in the
+    right place.
+    """
+    if not diagnostics:
+        return []
+    edit_start = max(0, min(edit_start, len(old_text)))
+    removed = max(0, min(removed, len(old_text) - edit_start))
+    added = max(0, added)
+    edit_end = edit_start + removed
+    delta = added - removed
+    old_lines = _line_offsets(old_text)
+    remapped: list[Diagnostic] = []
+
+    for diag in diagnostics:
+        if diag.line < 0 or diag.line >= len(old_lines):
+            continue
+        base = old_lines[diag.line]
+        line_end = (
+            old_lines[diag.line + 1] - 1
+            if diag.line + 1 < len(old_lines)
+            else len(old_text)
+        )
+        start = min(max(base + diag.start, base), line_end)
+        sentinel = diag.end >= 1_000_000
+        end = line_end if sentinel else min(max(base + diag.end, start), line_end)
+
+        if removed:
+            if start < edit_end and end > edit_start:
+                continue
+            if start >= edit_end:
+                start += delta
+                end += delta
+        else:
+            # The suggestion being applied is a zero-length diagnostic exactly
+            # at the insertion point; drop it along with spans it splits.
+            if start == end == edit_start:
+                continue
+            if start < edit_start < end:
+                continue
+            if start >= edit_start:
+                start += delta
+                end += delta
+
+        start = max(0, min(start, len(new_text)))
+        end = max(start, min(end, len(new_text)))
+        line, column = _offset_to_line_col(new_text, start)
+        if sentinel:
+            normalized_end = 1_000_000
+        else:
+            end_line, end_column = _offset_to_line_col(new_text, end)
+            normalized_end = end_column if end_line == line else 1_000_000
+        remapped.append(
+            replace(diag, line=line, start=column, end=normalized_end)
+        )
+    return remapped
 
 
 def _offset_to_line_col(text: str, offset: int) -> tuple[int, int]:
